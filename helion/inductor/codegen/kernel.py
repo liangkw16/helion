@@ -896,6 +896,89 @@ def reduction_types(features: SIMDKernelFeatures) -> OrderedSet[str | None]:
     )
 
 
+def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
+    """Whether a kernel with a reduction of ``reduction_type`` (an online
+    softmax or a Welford reduction) reads each rdim again after it: another
+    reduction over the rdim or a value of each element of it that depends on
+    the reduction's results, as the output of softmax(x, -1) or the sum of it,
+    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
+    where one block reads it once; a kernel that only reduces the rdim, as
+    cross-entropy's max and log-sum-exp, reads it once either way, and one
+    block of 262144 lanes is slower than the loop for them. So does one that
+    also writes a value of each element the reduction's results do not reach,
+    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
+    the loop writes it in the pass that reduces the rdim."""
+    total = sympy.Mul(features.numel, features.reduction_numel)
+    nodes = features.scheduler_nodes()
+    # The buffers the reduction's results reach, in kernel order: its own, then
+    # those of the nodes that read one of them.
+    reached = OrderedSet(
+        name
+        for node in nodes
+        if isinstance(node.node, ComputedBuffer)
+        and node.node.get_reduction_type() == reduction_type
+        for name in node.get_buffer_names()
+    )
+    for node in nodes:
+        if not isinstance(node.node, ComputedBuffer) or not any(
+            dep.name in reached for dep in node.read_writes.reads
+        ):
+            continue
+        if node.is_reduction() or V.graph.sizevars.statically_known_equals(
+            sympy_product(node.get_ranges()[0]), total
+        ):
+            return True
+        reached.update(node.get_buffer_names())
+    return False
+
+
+def short_matmul_rows(features: SIMDKernelFeatures) -> bool:
+    """A row variance reading the full output of a native matmul.
+
+    For h = a @ b + r, return h, torch.var_mean(h, -1), the addition can be
+    attached to either call. Inspect the producer's fused group to
+    recognize the product in both cases. A broadcast bias computed by
+    another product does not supply a full row for every output.
+
+    At [4096, 1536] on GB300 the dot with bias and residual and the
+    statistics took 19.51 us with one block per row, 20.12 us with a loop.
+    A handful of rows (16 of 4096) did as well with the loop. Up to
+    1024 values already take Inductor's persistent path.
+    """
+    if not (
+        helion_config.backend == "cute"
+        and V.graph.sizevars.statically_known_geq(features.numel, 128)
+        and V.graph.sizevars.statically_known_gt(features.reduction_numel, 1024)
+        and V.graph.sizevars.statically_known_leq(features.reduction_numel, 4096)
+        and "welford_reduce" in reduction_types(features)
+        and features.get_reduction_hint() == ReductionHint.INNER
+    ):
+        return False
+    total = sympy.Mul(features.numel, features.reduction_numel)
+    statistics = [
+        sn
+        for sn in features.reduction_nodes()
+        if isinstance(sn.node, ComputedBuffer)
+        and sn.node.get_reduction_type() == "welford_reduce"
+    ]
+    return any(
+        isinstance(dep, MemoryDep)
+        and V.graph.sizevars.statically_known_equals(dep.get_numel(), total)
+        and isinstance(
+            producer := node.scheduler.name_to_buf[dep.name].defining_op, SchedulerNode
+        )
+        # A SchedulerNode can hold a template. Only computed buffers
+        # support is_native_matmul(), including within a fused producer.
+        and any(
+            isinstance(part.node, ComputedBuffer) and part.is_native_matmul()
+            for part in node.scheduler.get_fused_node(producer).get_nodes()
+        )
+        for node in features.scheduler_nodes()
+        if any(node is sn or node.get_name() in sn.ancestors for sn in statistics)
+        for dep in node.unmet_dependencies
+    )
+
+
 def stock_persistent_variant(features: SIMDKernelFeatures, cooperative: bool) -> bool:
     """Whether stock Inductor compiles the kernel of `features` persistent as
     well: Triton's rule as config.triton.multi_kernel asks it, which raises its
@@ -4618,7 +4701,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         partials of a split reduction's first kernel. Each block of tile_r is
         reduced to its own weight, mean and m2, welford_reduce's in two sums
         over the block in registers (the mean, then the deviations' spread;
-        three in a layout split's guarded first kernel, four in the corrected
+        three with the overflow guard below, four in the corrected
         two-pass below),
         welford_combine's from its partials (their weights' sum, their weighted
         mean corrected by their deviations from it, their m2 plus the spread of
@@ -4672,7 +4755,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
         # Two sums over each block, as Inductor's welford_reduce_fallback()
         # reduces a persistent rdim: the mean, then m2, the deviations' spread
-        # (three where a layout split's first kernel sums x beside x * s under
+        # (three where the kernel sums x beside x * s under
         # the guard below; four where the corrected two-pass below also sums
         # the squares of x * s, and the deviations from the mean before m2).
         # As there, a mean that rounds leaves the deviations a mean of their
@@ -4726,6 +4809,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # constant channels still get the variance 0, and float32 inputs
             # keep the correction, which their blocks of a large mean and a
             # small spread need to stay within stock's errors.
+            # Rows read again already used a persistent reduction. For a
+            # newly persistent row, keep the correction unless adding
+            # equal values is exact. With 4096 copies of 0.55 * 2**100
+            # in float32, a chain of 128 adds per lane can round enough
+            # to overflow (x - mean) ** 2 instead of getting zero.
+            matmul_rows = (
+                self.persistent_reduction
+                and not rereads_rdim(self.features, "welford_reduce")
+                and short_matmul_rows(
+                    self.features.with_tiling_scores(self.tiling_scores)
+                )
+            )
             # A returned h = (a @ b).float() may store the FP32 accumulator
             # directly. Check the actual load even for a BF16 matmul.
             matmul_columns = (
@@ -4735,7 +4830,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 and matmul_welford_stage(self.current_node.node, self.features)
             )
             corrected = not self.mix_order_reduction and (
-                (matmul_columns and not self.exact_binade_sums(value))
+                ((matmul_rows or matmul_columns) and not self.exact_binade_sums(value))
                 or (
                     self.flat_runs
                     and not self.persistent_reduction
@@ -4759,7 +4854,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             guarded = (
                 self.persistent_reduction
                 and not corrected
-                and self.first_kernel_of_layout_split()
+                # Even an exact sum of bfloat16 values can overflow.
+                # For a row of 1536 copies of 2**122 use the finite
+                # sum(h / 2048) / (1536 / 2048) when sum(h) overflows.
+                and (self.first_kernel_of_layout_split() or matmul_rows)
             )
             if self.persistent_reduction:
                 # The rdim is one block of R values: the number 300.0,

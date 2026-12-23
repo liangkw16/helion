@@ -2404,6 +2404,44 @@ class TestTwoStepVariance(TestCase):
 
 
 class TestWelfordMerges(TestCase):
+    def test_short_matmul_rows(self):
+        def stats(a, b, residual):
+            h = a @ b + residual
+            return h, *torch.var_mean(h.float(), -1, correction=0)
+
+        for rows, width, backend, enabled, whole in (
+            (2048, 1536, "cute", True, True),
+            (2048, 3072, "cute", True, True),
+            (16, 4096, "cute", True, False),
+            (4096, 8192, "cute", True, False),
+            (2048, 1536, "triton", True, False),
+            (2048, 1536, "cute", False, False),
+        ):
+            with self.subTest(rows=rows, width=width, backend=backend, enabled=enabled):
+                a = cuda_tensor(rows, 1024, dtype=torch.bfloat16)
+                b = cuda_tensor(width, 1024, dtype=torch.bfloat16)
+                residual = cuda_tensor(rows, width, dtype=torch.bfloat16)
+                dot, row = helion_sources(
+                    stats,
+                    a,
+                    b.mT,
+                    residual,
+                    backend=backend,
+                    **{"triton.persistent_reductions": enabled},
+                )
+                self.assertIn("torch.addmm(", dot)
+                self.assertEqual("for tile_r in" in row, not whole)
+                if whole:
+                    self.assertIn("torch.isinf(", row)
+                    self.assertIn("torch.where(", row)
+
+    def test_standalone_welford_keeps_loop(self):
+        (row,) = helion_sources(
+            lambda h: torch.var_mean(h, -1, correction=0),
+            cuda_tensor(2048, 1536),
+        )
+        self.assertIn("for tile_r in hl.tile(1536)", row)
+
     def test_looped_var_mean_carries_its_merges(self):
         # A var_mean over a contiguous rdim that loops (persistent reductions
         # off): each merge of a block carries the rounding it lost into the
